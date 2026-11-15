@@ -16,7 +16,8 @@ source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env        # then put your Anthropic API key in ANTHROPIC_API_KEY
 
-python main.py "A story about a shy dragon who loves baking"
+python main.py                     # just run it; it asks what story you want
+python main.py "A story about a shy dragon who loves baking"   # or pass the request as a CLI arg
 python main.py "..." --baseline    # the original single call, for comparison
 pytest                             # tests run on a fake LLM, no API key needed
 ```
