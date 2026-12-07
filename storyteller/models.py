@@ -1,8 +1,9 @@
 """Pydantic types shared by every stage. Field ORDER matters: evidence/reason fields come
 first so the model writes its reasoning before it commits to a verdict."""
+import uuid
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 # The story type: which category prompt the writer gets and which checks the judge adds.
 Category = Literal["adventure", "silly", "comfort", "cozy"]
@@ -154,6 +155,8 @@ class StorySession(BaseModel):
     """One conversation: it starts with the request, and every turn either quits or adds
     feedback. spec and story stay None until the first story is delivered."""
     request: str
+    # Groups this conversation's traces in Langfuse (first story + every feedback turn).
+    session_id: str = Field(default_factory=lambda: uuid.uuid4().hex)
     feedback: list[str] = []          # every piece of feedback so far, oldest first
     spec: StorySpec | None = None     # what the delivered story was written from
     story: DraftVersion | None = None # the delivered version; the next feedback revises this

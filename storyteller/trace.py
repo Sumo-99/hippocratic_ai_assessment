@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 
 from . import config
+from .tracing import get_client
 
 
 class Trace:
@@ -26,7 +27,9 @@ class Trace:
     def stage(self, name: str):
         start = time.monotonic()
         try:
-            yield
+            # One Langfuse span per stage; the llm.<stage> generations nest under it.
+            with get_client().start_as_current_observation(name=name, as_type="chain"):
+                yield
         finally:  # still record time if the stage raises
             self.timings[name] = self.timings.get(name, 0.0) + time.monotonic() - start
 

@@ -7,7 +7,7 @@ import asyncio
 import re
 
 import ui  # how the CLI looks; this file is only what happens
-from storyteller import config, pipeline
+from storyteller import config, pipeline, tracing
 from storyteller.llm import LLMError
 from ui import read_feedback, with_spinner
 
@@ -97,4 +97,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    finally:
+        tracing.flush()  # short-lived process: send any buffered Langfuse spans before exit

@@ -9,6 +9,7 @@ from openai import AsyncOpenAI
 from pydantic import BaseModel, ValidationError
 
 from . import config
+from .tracing import get_client
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -68,9 +69,9 @@ class OpenRouterClient:
 
     async def _with_retries(self, system, user, response_format, stage, schema=None):
         last: Exception | None = None
-        for attempt in range(config.RETRIES):
+        for attempt in range(config.RETRIES):  # attempt is 0-based
             try:
-                content = await self._raw_call(system, user, response_format, stage)
+                content = await self._raw_call(system, user, response_format, stage, attempt)
                 # Validation sits inside the retry loop: bad JSON is retried like an API error.
                 return content if schema is None else schema.model_validate_json(content)
             except openai.APIStatusError as e:
@@ -84,7 +85,7 @@ class OpenRouterClient:
                 await asyncio.sleep(2 ** attempt)
         raise LLMError(f"{stage}: failed after {config.RETRIES} attempts: {last}") from last
 
-    async def _raw_call(self, system, user, response_format, stage) -> str:
+    async def _raw_call(self, system, user, response_format, stage, attempt=0) -> str:
         if self.total_cost >= config.MAX_RUN_COST_USD:  # refuse to start a call once over budget
             raise BudgetExceeded(f"run cost ${self.total_cost:.4f} >= ${config.MAX_RUN_COST_USD}")
         messages = [{"role": "user", "content": user}]
@@ -103,22 +104,42 @@ class OpenRouterClient:
         )
         if response_format is not None:
             kwargs["response_format"] = response_format
-        start = time.monotonic()
-        resp = await self._client.chat.completions.create(**kwargs)
-        seconds = time.monotonic() - start
+        # DECISION: one Langfuse generation per HTTP attempt, built by hand instead of the
+        # langfuse.openai drop-in. OpenRouter reports the exact cost in usage.cost, which the
+        # drop-in cannot pass on, and Langfuse has no price for this model id, so we send both.
+        # Alternative: the drop-in AsyncOpenAI (less code, but no cost and no per-attempt metadata).
+        with get_client().start_as_current_observation(
+                as_type="generation", name=f"llm.{stage}", model=config.MODEL, input=messages,
+                model_parameters={"max_tokens": config.MAX_TOKENS},
+                metadata={"stage": stage, "attempt": attempt + 1,
+                          "structured": response_format is not None}) as gen:
+            start = time.monotonic()
+            try:
+                resp = await self._client.chat.completions.create(**kwargs)
+            except Exception as e:  # the retry loop decides what happens next; record why it failed
+                gen.update(level="ERROR", status_message=f"{type(e).__name__}: {e}")
+                raise
+            seconds = time.monotonic() - start
 
-        usage = resp.usage
-        if usage is None:  # can't track spend without it, so fail loudly instead of guessing
-            raise LLMError(f"{stage}: response had no usage data")
-        cost = float(getattr(usage, "cost", 0.0) or 0.0)  # extra field, not in the SDK's typed model
-        if cost == 0.0:
-            # DECISION: if OpenRouter omits usage.cost, estimate it from token counts so the
-            # budget guard still works instead of silently reading every call as free.
-            cost = (usage.prompt_tokens * config.PRICE_IN_PER_TOKEN
-                    + usage.completion_tokens * config.PRICE_OUT_PER_TOKEN)
+            usage = resp.usage
+            if usage is None:  # can't track spend without it, so fail loudly instead of guessing
+                gen.update(level="ERROR", status_message="response had no usage data")
+                raise LLMError(f"{stage}: response had no usage data")
+            cost = float(getattr(usage, "cost", 0.0) or 0.0)  # extra field, not in the SDK's typed model
+            if cost == 0.0:
+                # DECISION: if OpenRouter omits usage.cost, estimate it from token counts so the
+                # budget guard still works instead of silently reading every call as free.
+                cost = (usage.prompt_tokens * config.PRICE_IN_PER_TOKEN
+                        + usage.completion_tokens * config.PRICE_OUT_PER_TOKEN)
+            content = resp.choices[0].message.content or ""
+            gen.update(output=content,
+                       usage_details={"input": usage.prompt_tokens,
+                                      "output": usage.completion_tokens,
+                                      "total": usage.prompt_tokens + usage.completion_tokens},
+                       cost_details={"total": cost})
         self.total_cost += cost
         if self.on_usage:
             self.on_usage(stage, usage.prompt_tokens, usage.completion_tokens, cost, seconds)
         if self.total_cost > config.MAX_RUN_COST_USD:
             raise BudgetExceeded(f"run cost ${self.total_cost:.4f} > ${config.MAX_RUN_COST_USD}")
-        return resp.choices[0].message.content or ""
+        return content

@@ -25,6 +25,7 @@ from .options import get_options, pick
 from .models import DraftVersion, Evaluation, PipelineResult, StorySession, StorySpec
 from .overrides import apply_overrides
 from .trace import Trace
+from .tracing import current_trace_id, get_client, propagate_attributes
 
 CANNED_SAFETY_MESSAGE = (
     "I'm sorry, I couldn't make a story for that request that I'm happy to tell at bedtime. "
@@ -84,6 +85,12 @@ async def _judge(llm, spec: StorySpec, text: str, request: str) -> Evaluation:
     return apply_overrides(await evaluate(llm, spec, text, request), spec.overrides)
 
 
+def _eval_summary(ev: Evaluation) -> dict:
+    """What a round span shows in Langfuse: how the judge scored that draft."""
+    return {"all_passed": ev.all_passed, "hard_failures": ev.hard_failures,
+            "soft_failures": ev.soft_failures, "overridden": ev.overridden}
+
+
 # ---- write, judge, revise ----------------------------------------------------------------
 
 async def write_and_revise(llm, spec: StorySpec, trace: Trace, request: str,
@@ -94,17 +101,22 @@ async def write_and_revise(llm, spec: StorySpec, trace: Trace, request: str,
     Round 0 is a fresh draft, or, on a feedback turn (`previous` set), a revision of the
     delivered story asked to make the feedback's `change`."""
     with trace.stage("write_and_revise"):
-        if previous is None:
-            text, sent = await write_story(llm, spec), None
-        else:
-            # DECISION: round 0 of a feedback turn is the turn's new baseline and is never
-            # guard-compared with the delivered story. The delivered story no longer meets what
-            # the user asked for, so it must not win just because it passed more hard checks;
-            # the loop below repairs the revision instead.
-            sent = f"- Feedback on this story: {change}"
-            text = await revise_story(llm, spec, previous.text, sent)
-        kept = DraftVersion(round=0, text=text, evaluation=await _judge(llm, spec, text, request),
-                            feedback_sent=sent)
+        # DECISION: one Langfuse span per round, so the tree shows which round fixed or broke
+        # what. Round 0 is the draft (or the feedback revision) plus its first judging.
+        with get_client().start_as_current_observation(name="round-0", as_type="chain") as obs:
+            if previous is None:
+                text, sent = await write_story(llm, spec), None
+            else:
+                # DECISION: round 0 of a feedback turn is the turn's new baseline and is never
+                # guard-compared with the delivered story. The delivered story no longer meets
+                # what the user asked for, so it must not win just because it passed more hard
+                # checks; the loop below repairs the revision instead.
+                sent = f"- Feedback on this story: {change}"
+                text = await revise_story(llm, spec, previous.text, sent)
+            kept = DraftVersion(round=0, text=text,
+                                evaluation=await _judge(llm, spec, text, request),
+                                feedback_sent=sent)
+            obs.update(output=_eval_summary(kept.evaluation))
         versions, guard_log = [kept], []
         # There is feedback (preferences, or this is a feedback turn): the guard protects it,
         # and every loop revision is told not to undo it.
@@ -113,21 +125,24 @@ async def write_and_revise(llm, spec: StorySpec, trace: Trace, request: str,
         for rnd in range(1, config.MAX_ROUNDS + 1):
             if kept.evaluation.all_passed:
                 break  # nothing left to fix
-            # Feedback lists only the FAILED items of the version we kept: hard ones if any
-            # failed, otherwise the soft ones (see feedback.build_feedback). Overridden failures
-            # are already out of those lists, so they are never sent.
-            feedback = build_feedback(kept.evaluation, keep=spec.preferences)
-            # The revision starts from the kept version, in full, under the same system prompt.
-            new_text = await revise_story(llm, spec, kept.text, feedback)
-            new = DraftVersion(round=rnd, text=new_text,
-                               evaluation=await _judge(llm, spec, new_text, request),
-                               feedback_sent=feedback)
-            versions.append(new)
-            prev = kept
-            kept = keep_better(prev, new, protect)  # the next round starts from the kept one
-            guard_log.append({"round": rnd, "kept_round": kept.round,
-                              "previous_hard": prev.evaluation.hard_failures,
-                              "new_hard": new.evaluation.hard_failures})
+            with get_client().start_as_current_observation(name=f"round-{rnd}",
+                                                           as_type="chain") as obs:
+                # Feedback lists only the FAILED items of the version we kept: hard ones if any
+                # failed, otherwise the soft ones (see feedback.build_feedback). Overridden
+                # failures are already out of those lists, so they are never sent.
+                feedback = build_feedback(kept.evaluation, keep=spec.preferences)
+                # The revision starts from the kept version, in full, under the same system prompt.
+                new_text = await revise_story(llm, spec, kept.text, feedback)
+                new = DraftVersion(round=rnd, text=new_text,
+                                   evaluation=await _judge(llm, spec, new_text, request),
+                                   feedback_sent=feedback)
+                versions.append(new)
+                prev = kept
+                kept = keep_better(prev, new, protect)  # the next round starts from the kept one
+                guard_log.append({"round": rnd, "kept_round": kept.round,
+                                  "previous_hard": prev.evaluation.hard_failures,
+                                  "new_hard": new.evaluation.hard_failures})
+                obs.update(output={**_eval_summary(new.evaluation), "kept_round": kept.round})
             if kept is prev and _hard_rank(new)[:2] == _hard_rank(prev)[:2]:
                 # DECISION: the revision tied on hard checks and was rejected only because it
                 # dropped the requested change. The kept version is unchanged, so the next round
@@ -229,8 +244,36 @@ def _usage_summary(calls: list[dict]) -> dict:
 
 async def _turn(session: StorySession, llm: LLMClient | None,
                 feedback: str | None = None) -> PipelineResult:
+    """The Langfuse trace for one turn: one root observation, one trace, grouped into the
+    conversation by session_id. The work itself is in _run_turn."""
+    first = feedback is None
+    with get_client().start_as_current_observation(
+            name="story-turn" if first else "feedback-turn", as_type="chain",
+            # Only what the user typed, not the whole session object.
+            input={"request": session.request} if first else {"feedback": feedback}) as root:
+        with propagate_attributes(session_id=session.session_id,
+                                  tags=["first-story" if first else "feedback"]):
+            result = await _run_turn(session, llm, feedback)
+        root.update(output={"status": result.status, "story": result.story,
+                            "message": result.message},
+                    metadata={"runs_file": result.trace_path or ""})
+        if result.status == "story":  # a rejected/failed turn returns the OLD session: no scores
+            ev = result.session.story.evaluation
+            # Quality signals on the trace, so runs can be filtered and compared in Langfuse.
+            lf = get_client()
+            lf.score_current_trace(name="all_passed", value=float(ev.all_passed),
+                                   data_type="BOOLEAN")
+            lf.score_current_trace(name="hard_failures", value=len(ev.hard_failures),
+                                   data_type="NUMERIC")
+    return result
+
+
+async def _run_turn(session: StorySession, llm: LLMClient | None,
+                    feedback: str | None = None) -> PipelineResult:
     """Trace, budget and usage handling shared by the first story and every feedback turn."""
     trace = Trace(session.request)
+    if (trace_id := current_trace_id()):
+        trace.set("langfuse_trace_id", trace_id)  # ties runs/*.json to the Langfuse trace
     all_feedback = [*session.feedback, feedback] if feedback is not None else session.feedback
     trace.set("feedback", all_feedback)
     trace.set("turn", len(all_feedback))
@@ -276,4 +319,8 @@ async def give_feedback(session: StorySession, feedback: str,
 async def baseline(request: str, llm: LLMClient | None = None) -> str:
     """The original main.py behaviour, for comparison: one call, just the request."""
     llm = llm or OpenRouterClient()
-    return await llm.text("", request, stage="baseline")
+    with get_client().start_as_current_observation(name="baseline", as_type="chain",
+                                                   input={"request": request}) as root:
+        story = await llm.text("", request, stage="baseline")
+        root.update(output={"story": story})
+    return story

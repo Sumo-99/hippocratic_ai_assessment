@@ -1,4 +1,5 @@
 openai
+langfuse>=5
 pydantic>=2
 python-dotenv
 pytest
